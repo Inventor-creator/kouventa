@@ -1,0 +1,87 @@
+{
+  "src/auth/auth_middleware_fn.rs": {
+    "mtime": 1796157021.921129,
+    "ast_hash": "44eedf4b8f2899457fa096ba7ee94a03",
+    "semantic_hash": ""
+  },
+  "src/auth/mod.rs": {
+    "mtime": 1796139098.207252,
+    "ast_hash": "55d693635d20b509659792f8bd063dd3",
+    "semantic_hash": ""
+  },
+  "src/lib.rs": {
+    "mtime": 1794923969.503987,
+    "ast_hash": "77b551d92bf2da2de54395f007e5b158",
+    "semantic_hash": ""
+  },
+  "src/main.rs": {
+    "mtime": 1796157272.7245512,
+    "ast_hash": "c15b134ca203b4247f2207c591a9a656",
+    "semantic_hash": ""
+  },
+  "src/routes/auth_routes.rs": {
+    "mtime": 1795640162.6825793,
+    "ast_hash": "0550dca87496307784b96e943a8154af",
+    "semantic_hash": ""
+  },
+  "src/routes/messages.rs": {
+    "mtime": 1797150820.268924,
+    "ast_hash": "e9b7c4fe97d27d912a41ceabf8052074",
+    "semantic_hash": ""
+  },
+  "src/routes/mod.rs": {
+    "mtime": 1796137383.9791715,
+    "ast_hash": "3a2f6691f6a23d29c9594a63a2b604a6",
+    "semantic_hash": ""
+  },
+  "src/routes/rooms.rs": {
+    "mtime": 1797150832.9441354,
+    "ast_hash": "313ceb9c68628d86fae81daf534c67ea",
+    "semantic_hash": ""
+  },
+  "src/routes/root.rs": {
+    "mtime": 1794924240.7776103,
+    "ast_hash": "ec774d54c77e45800088f4bda9ff608d",
+    "semantic_hash": ""
+  },
+  "src/routes/socket.rs": {
+    "mtime": 1797150832.9461088,
+    "ast_hash": "b80f45e6a641c4de5d8ea73cac924197",
+    "semantic_hash": ""
+  },
+  "src/structs/appstate.rs": {
+    "mtime": 1795881350.2700431,
+    "ast_hash": "237a832961cf69f5531ff9d3fff730be",
+    "semantic_hash": ""
+  },
+  "src/structs/claims.rs": {
+    "mtime": 1796139794.7920444,
+    "ast_hash": "e44724c5076f5d92665b03c3cbfcf629",
+    "semantic_hash": ""
+  },
+  "src/structs/db_structs/mod.rs": {
+    "mtime": 1795263011.1631975,
+    "ast_hash": "0cb85c19e8b4c90cfe8b483036694870",
+    "semantic_hash": ""
+  },
+  "src/structs/db_structs/users.rs": {
+    "mtime": 1795639650.169567,
+    "ast_hash": "c58eb98b2044fbf8ad67d6aa6cff7de5",
+    "semantic_hash": ""
+  },
+  "src/structs/messages.rs": {
+    "mtime": 1796160411.4679227,
+    "ast_hash": "2bba90a6ed1835f4f5b6ae7f013af35f",
+    "semantic_hash": ""
+  },
+  "src/structs/mod.rs": {
+    "mtime": 1796137621.5297835,
+    "ast_hash": "a25f3dbd7d85372dc46553a2d4883bc9",
+    "semantic_hash": ""
+  },
+  "src/structs/rooms.rs": {
+    "mtime": 1797078535.474511,
+    "ast_hash": "9ad8573efbecd64375695a7f339eb843",
+    "semantic_hash": ""
+  }
+}

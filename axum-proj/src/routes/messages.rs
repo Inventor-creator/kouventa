@@ -30,7 +30,13 @@ async fn get_msgs_pages(
     Extension(ex): Extension<Claims>,
     Json(page_info): Json<MsgPageCall>,
 ) -> Result<Json<Vec<Msg>>, StatusCode> {
-    if !super::rooms::is_member(&page_info.chatroom_id, &ex.id, &state.db).await {
+    let member = super::rooms::is_member(&page_info.chatroom_id, &ex.id, &state.db)
+        .await
+        .map_err(|err| {
+            eprintln!("Room membership lookup failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !member {
         return Err(StatusCode::UNAUTHORIZED);
     }
 

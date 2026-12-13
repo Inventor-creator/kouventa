@@ -113,11 +113,6 @@ pub async fn fetch_history(
     Ok(messages)
 }
 
-#[derive(Serialize)]
-struct GetRooms {
-    user_id: Uuid,
-}
-
 #[derive(Debug)]
 pub enum RoomsError {
     Expired,
@@ -227,13 +222,9 @@ pub async fn fetch_rooms(
     }
     let url = endpoint_url(server, "/router/get_rooms")
         .map_err(|_| RoomsError::Failed("Invalid server URL".into()))?;
-    // The backend currently requires a JSON body on GET and selects by user_id.
     let response = client
         .request(Method::GET, url)
         .header("Authorization", &session.token)
-        .json(&GetRooms {
-            user_id: session.user_id,
-        })
         .send()
         .await
         .map_err(|_| RoomsError::Failed("Cannot reach server. Press R to retry.".into()))?;
@@ -250,6 +241,149 @@ pub async fn fetch_rooms(
         .json::<Vec<Room>>()
         .await
         .map_err(|_| RoomsError::Failed("Invalid room list from server. Press R to retry.".into()))
+}
+
+pub async fn fetch_invites(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+) -> Result<Vec<Room>, RoomsError> {
+    let response = invite_request(
+        client,
+        server,
+        session,
+        Method::GET,
+        "/router/get_pending_invites",
+    )?
+    .send()
+    .await
+    .map_err(|_| RoomsError::Failed("Cannot load pending invites. Press R to retry.".into()))?;
+    invite_response(response)
+        .await?
+        .json::<Vec<Room>>()
+        .await
+        .map_err(|_| RoomsError::Failed("Invalid pending invites response.".into()))
+}
+
+pub async fn create_room(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+    name: &str,
+) -> Result<Room, RoomsError> {
+    if remaining(session.expires_at).is_none() {
+        return Err(RoomsError::Expired);
+    }
+    let name = name.trim();
+    if name.is_empty() || matches!(name, "." | "..") || name.chars().any(char::is_control) {
+        return Err(RoomsError::Failed(
+            "Enter a valid chatroom name (not . or ..).".into(),
+        ));
+    }
+    let mut url = endpoint_url(server, "/router/create_room")
+        .map_err(|_| RoomsError::Failed("Invalid server URL".into()))?;
+    url.path_segments_mut()
+        .map_err(|_| RoomsError::Failed("Invalid server URL".into()))?
+        .push(name);
+    let response = client
+        .post(url)
+        .header("Authorization", &session.token)
+        .send()
+        .await
+        .map_err(|_| RoomsError::Failed("Could not reach server. Please retry.".into()))?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(RoomsError::Expired);
+    }
+    if !response.status().is_success() {
+        return Err(RoomsError::Failed(format!(
+            "Could not create chatroom (HTTP {}).",
+            response.status()
+        )));
+    }
+    response.json::<Room>().await.map_err(|_| {
+        RoomsError::Failed("Invalid creation response. Refresh chatrooms before retrying.".into())
+    })
+}
+
+pub async fn accept_invite(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+    room_id: Uuid,
+) -> Result<(), RoomsError> {
+    let response = invite_request(
+        client,
+        server,
+        session,
+        Method::POST,
+        "/router/accept_invite",
+    )?
+    .query(&[("room_id", room_id.to_string())])
+    .send()
+    .await
+    .map_err(|_| RoomsError::Failed("Cannot accept invite. Please retry.".into()))?;
+    invite_response(response).await?;
+    Ok(())
+}
+
+pub async fn invite_user(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+    room_id: Uuid,
+    username: &str,
+) -> Result<(), RoomsError> {
+    #[derive(Serialize)]
+    struct Invite<'a> {
+        room_id: Uuid,
+        username: &'a str,
+    }
+    let response = invite_request(
+        client,
+        server,
+        session,
+        Method::POST,
+        "/router/invite_to_room",
+    )?
+    .json(&Invite { room_id, username })
+    .send()
+    .await
+    .map_err(|_| RoomsError::Failed("Cannot send invite. Please retry.".into()))?;
+    invite_response(response).await?;
+    Ok(())
+}
+
+fn invite_request(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+    method: Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, RoomsError> {
+    if remaining(session.expires_at).is_none() {
+        return Err(RoomsError::Expired);
+    }
+    let url =
+        endpoint_url(server, path).map_err(|_| RoomsError::Failed("Invalid server URL".into()))?;
+    Ok(client
+        .request(method, url)
+        .header("Authorization", &session.token))
+}
+
+async fn invite_response(response: reqwest::Response) -> Result<reqwest::Response, RoomsError> {
+    match response.status() {
+        StatusCode::UNAUTHORIZED => Err(RoomsError::Expired),
+        StatusCode::FORBIDDEN => Err(RoomsError::Failed(
+            "Only the room creator can invite users.".into(),
+        )),
+        StatusCode::NOT_FOUND => Err(RoomsError::Failed(
+            "Username or pending invite not found. Refresh and retry.".into(),
+        )),
+        status if !status.is_success() => Err(RoomsError::Failed(format!(
+            "Invite request failed (HTTP {status})."
+        ))),
+        _ => Ok(response),
+    }
 }
 
 pub async fn run(
@@ -561,7 +695,7 @@ mod tests {
                 text.to_ascii_lowercase()
                     .contains("authorization: raw-test-token\r\n")
             );
-            assert!(text.contains(r#"{"user_id":"00000000-0000-0000-0000-000000000001"}"#));
+            assert!(text.ends_with("\r\n\r\n")); // identity now comes from authenticated claims
             stream.write_all(format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -832,5 +966,209 @@ mod tests {
             assert_eq!(result[0].content, "hello");
         }
         server_task.await.unwrap();
+    }
+
+    async fn mock_invite_api(
+        method: &'static str,
+        path: String,
+        expected_body: Option<serde_json::Value>,
+        status: &'static str,
+        body: &'static str,
+    ) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 2048];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|value| value.parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8(request).unwrap();
+            let (headers, payload) = text.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with(&format!("{method} {path} HTTP/1.1")));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: raw-test-token")
+            );
+            if let Some(expected) = expected_body {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+                    expected
+                );
+            } else {
+                assert!(payload.is_empty());
+            }
+            stream.write_all(format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        });
+        (server, task)
+    }
+
+    #[tokio::test]
+    async fn pending_invites_accept_query_and_username_invitation_match_backend() {
+        let client = Client::new();
+        let session = test_session();
+        let id = Uuid::from_u128(2);
+        let (server, task) = mock_invite_api(
+            "GET",
+            "/router/get_pending_invites".into(),
+            None,
+            "200 OK",
+            r#"[{"id":"00000000-0000-0000-0000-000000000002","name":"Friends"}]"#,
+        )
+        .await;
+        let invites = fetch_invites(&client, &server, &session).await.unwrap();
+        assert_eq!(invites[0].id, id);
+        assert_eq!(invites[0].name, "Friends");
+        task.await.unwrap();
+        let (server, task) = mock_invite_api(
+            "POST",
+            format!("/router/accept_invite?room_id={id}"),
+            None,
+            "200 OK",
+            "",
+        )
+        .await;
+        accept_invite(&client, &server, &session, id).await.unwrap();
+        task.await.unwrap();
+        let (server, task) = mock_invite_api(
+            "POST",
+            "/router/invite_to_room".into(),
+            Some(serde_json::json!({"room_id": id, "username": "bob"})),
+            "200 OK",
+            "",
+        )
+        .await;
+        invite_user(&client, &server, &session, id, "bob")
+            .await
+            .unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invitation_errors_and_empty_invites_are_handled() {
+        let client = Client::new();
+        let session = test_session();
+        for (status, expected) in [("403 Forbidden", "creator"), ("404 Not Found", "not found")] {
+            let (server, task) = mock_invite_api(
+                "POST",
+                "/router/invite_to_room".into(),
+                Some(serde_json::json!({"room_id": Uuid::nil(), "username": "bob"})),
+                status,
+                "",
+            )
+            .await;
+            assert!(
+                matches!(invite_user(&client, &server, &session, Uuid::nil(), "bob").await,
+                Err(RoomsError::Failed(text)) if text.contains(expected))
+            );
+            task.await.unwrap();
+        }
+        let (server, task) = mock_invite_api(
+            "GET",
+            "/router/get_pending_invites".into(),
+            None,
+            "401 Unauthorized",
+            "",
+        )
+        .await;
+        assert!(matches!(
+            fetch_invites(&client, &server, &session).await,
+            Err(RoomsError::Expired)
+        ));
+        task.await.unwrap();
+        let (server, task) = mock_invite_api(
+            "GET",
+            "/router/get_pending_invites".into(),
+            None,
+            "200 OK",
+            "[]",
+        )
+        .await;
+        assert!(
+            fetch_invites(&client, &server, &session)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_room_encodes_name_and_reads_created_room() {
+        let client = Client::new();
+        let session = test_session();
+        let (server, task) = mock_invite_api(
+            "POST",
+            "/router/create_room/Team%20%2F%20Rust%3F%23".into(),
+            None,
+            "200 OK",
+            r#"{"id":"00000000-0000-0000-0000-000000000005","name":"Team / Rust?#"}"#,
+        )
+        .await;
+        let room = create_room(&client, &server, &session, "  Team / Rust?#  ")
+            .await
+            .unwrap();
+        assert_eq!(room.id, Uuid::from_u128(5));
+        assert_eq!(room.name, "Team / Rust?#");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_room_handles_invalid_names_and_errors() {
+        let client = Client::new();
+        let session = test_session();
+        let url = server_url("http://127.0.0.1:1").unwrap();
+        for name in ["", "   ", ".", "..", "room\nname"] {
+            assert!(matches!(
+                create_room(&client, &url, &session, name).await,
+                Err(RoomsError::Failed(_))
+            ));
+        }
+        let (server, task) = mock_invite_api(
+            "POST",
+            "/router/create_room/Friends".into(),
+            None,
+            "401 Unauthorized",
+            "",
+        )
+        .await;
+        assert!(matches!(
+            create_room(&client, &server, &session, "Friends").await,
+            Err(RoomsError::Expired)
+        ));
+        task.await.unwrap();
+        let (server, task) = mock_invite_api(
+            "POST",
+            "/router/create_room/Friends".into(),
+            None,
+            "500 Internal Server Error",
+            "",
+        )
+        .await;
+        assert!(
+            matches!(create_room(&client, &server, &session, "Friends").await,
+            Err(RoomsError::Failed(error)) if error.contains("500"))
+        );
+        task.await.unwrap();
     }
 }

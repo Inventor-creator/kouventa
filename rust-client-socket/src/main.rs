@@ -40,7 +40,33 @@ struct App {
     viewport: Viewport,
     room_messages: HashMap<uuid::Uuid, VecDeque<String>>,
     history: HashMap<uuid::Uuid, HistoryState>,
+    invites: InvitesState,
+    create: CreateRoomState,
+    created_rooms: HashSet<uuid::Uuid>,
     menu: Option<Menu>,
+}
+
+#[derive(Default)]
+struct CreateRoomState {
+    name: String,
+    busy: bool,
+    status: String,
+}
+
+#[derive(Default)]
+struct InvitesState {
+    rooms: Vec<network::Room>,
+    selected: usize,
+    loaded: bool,
+    busy: bool,
+    status: String,
+    username: String,
+}
+
+enum InviteResult {
+    Listed(Result<Vec<network::Room>, network::RoomsError>),
+    Accepted(uuid::Uuid, Result<(), network::RoomsError>),
+    Sent(Result<(), network::RoomsError>),
 }
 
 struct HistoryState {
@@ -87,6 +113,9 @@ enum Screen {
     Register,
     Rooms,
     Chat,
+    Invites,
+    InviteUser,
+    CreateRoom,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +126,12 @@ enum Field {
 }
 
 impl App {
+    fn can_invite(&self) -> bool {
+        self.room
+            .as_ref()
+            .is_some_and(|room| self.created_rooms.contains(&room.id))
+    }
+
     fn unread(&self) -> usize {
         self.room
             .as_ref()
@@ -115,7 +150,7 @@ impl App {
     }
 
     fn receive_live(&mut self, message: String) {
-        if self.mode != Screen::Chat || self.room.is_none() {
+        if !matches!(self.mode, Screen::Chat | Screen::InviteUser) || self.room.is_none() {
             return;
         }
         let was_at_bottom = self.scroll == 0;
@@ -172,6 +207,74 @@ impl App {
         if self.menu.is_some() {
             return self.menu_key(key);
         }
+        if self.mode == Screen::CreateRoom {
+            return match key.code {
+                KeyCode::Esc => self.activate(Action::Back),
+                KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::Logout
+                }
+                KeyCode::Enter => self.activate(Action::CreateRoom),
+                KeyCode::Backspace if !self.create.busy => {
+                    self.create.name.pop();
+                    Action::None
+                }
+                KeyCode::Char(c)
+                    if !self.create.busy
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    self.create.name.push(c);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
+        if self.mode == Screen::Invites {
+            return match key.code {
+                KeyCode::Esc => self.activate(Action::Back),
+                KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::Logout
+                }
+                KeyCode::Up | KeyCode::Char('k') if !self.invites.busy => {
+                    self.invites.selected = self.invites.selected.saturating_sub(1);
+                    Action::None
+                }
+                KeyCode::Down | KeyCode::Char('j') if !self.invites.busy => {
+                    self.invites.selected =
+                        (self.invites.selected + 1).min(self.invites.rooms.len().saturating_sub(1));
+                    Action::None
+                }
+                KeyCode::Char('r' | 'R') => self.activate(Action::RefreshInvites),
+                KeyCode::Enter => self.activate(Action::AcceptInvite),
+                _ => Action::None,
+            };
+        }
+        if self.mode == Screen::InviteUser {
+            return match key.code {
+                KeyCode::Esc => self.activate(Action::Back),
+                KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Action::Logout
+                }
+                KeyCode::Enter => self.activate(Action::SendInvite),
+                KeyCode::Backspace if !self.invites.busy => {
+                    self.invites.username.pop();
+                    Action::None
+                }
+                KeyCode::Char(c)
+                    if !self.invites.busy
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    self.invites.username.push(c);
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
         if self.mode == Screen::Rooms {
             if self.searching_rooms {
                 match key.code {
@@ -202,6 +305,8 @@ impl App {
                     Action::Logout
                 }
                 KeyCode::Char('r' | 'R') if !self.rooms_loading => Action::FetchRooms,
+                KeyCode::Char('i' | 'I') => self.activate(Action::OpenInvites),
+                KeyCode::Char('c' | 'C') => self.activate(Action::OpenCreateRoom),
                 KeyCode::Char('/') => self.activate(Action::SearchRooms),
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.activate(Action::ClearSearch)
@@ -255,6 +360,9 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => return Action::Back,
+            KeyCode::Char('n' | 'N') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.activate(Action::OpenInviteUser);
+            }
             KeyCode::Char('r' | 'R')
                 if key.modifiers.contains(KeyModifiers::CONTROL) && !self.connected =>
             {
@@ -363,6 +471,12 @@ impl App {
                     commands.push(MenuEntry::new("Refresh chatrooms", "R", Action::FetchRooms));
                 }
                 commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands.push(MenuEntry::new("Pending invites", "I", Action::OpenInvites));
+                commands.push(MenuEntry::new(
+                    "Create chatroom",
+                    "C",
+                    Action::OpenCreateRoom,
+                ));
                 commands
             }
             Screen::Chat => {
@@ -377,6 +491,52 @@ impl App {
                 commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
                 commands.push(MenuEntry::new("Scroll up", "Ctrl+U", Action::ScrollUp));
                 commands.push(MenuEntry::new("Scroll down", "Ctrl+D", Action::ScrollDown));
+                if self.can_invite() {
+                    commands.push(MenuEntry::new(
+                        "Invite someone",
+                        "Ctrl+N",
+                        Action::OpenInviteUser,
+                    ));
+                }
+                commands
+            }
+            Screen::Invites => {
+                let mut commands = vec![MenuEntry::new("Back to chatrooms", "Esc", Action::Back)];
+                if !self.invites.busy {
+                    if self.invites.rooms.get(self.invites.selected).is_some() {
+                        commands.push(MenuEntry::new(
+                            "Accept invite",
+                            "Enter",
+                            Action::AcceptInvite,
+                        ));
+                    }
+                    commands.push(MenuEntry::new(
+                        "Refresh invites",
+                        "R",
+                        Action::RefreshInvites,
+                    ));
+                }
+                commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands
+            }
+            Screen::InviteUser => {
+                let mut commands = vec![MenuEntry::new("Back to chat", "Esc", Action::Back)];
+                if !self.invites.busy && self.can_invite() {
+                    commands.push(MenuEntry::new("Send invite", "Enter", Action::SendInvite));
+                }
+                commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands
+            }
+            Screen::CreateRoom => {
+                let mut commands = vec![MenuEntry::new("Back to chatrooms", "Esc", Action::Back)];
+                if !self.create.busy {
+                    commands.push(MenuEntry::new(
+                        "Create chatroom",
+                        "Enter",
+                        Action::CreateRoom,
+                    ));
+                }
+                commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
                 commands
             }
         };
@@ -408,6 +568,74 @@ impl App {
 
     fn activate(&mut self, action: Action) -> Action {
         match action {
+            Action::OpenCreateRoom if self.mode == Screen::Rooms => {
+                self.mode = Screen::CreateRoom;
+                self.menu = None;
+                Action::None
+            }
+            Action::CreateRoom if self.mode == Screen::CreateRoom && !self.create.busy => {
+                let name = self.create.name.trim();
+                if name.is_empty()
+                    || matches!(name, "." | "..")
+                    || name.chars().any(char::is_control)
+                {
+                    self.create.status = "Enter a valid chatroom name (not . or ..).".into();
+                    Action::None
+                } else {
+                    Action::CreateRoom
+                }
+            }
+            Action::Back if self.mode == Screen::CreateRoom => {
+                self.mode = Screen::Rooms;
+                self.menu = None;
+                Action::None
+            }
+            Action::OpenInvites if self.mode == Screen::Rooms => {
+                self.mode = Screen::Invites;
+                self.menu = None;
+                if self.invites.busy {
+                    Action::None
+                } else {
+                    Action::RefreshInvites
+                }
+            }
+            Action::OpenInviteUser if self.mode == Screen::Chat && self.can_invite() => {
+                self.mode = Screen::InviteUser;
+                self.menu = None;
+                self.invites.status =
+                    "Enter the username to invite. Only room creators can send invites.".into();
+                Action::None
+            }
+            Action::RefreshInvites if self.mode == Screen::Invites && !self.invites.busy => {
+                Action::RefreshInvites
+            }
+            Action::AcceptInvite
+                if self.mode == Screen::Invites
+                    && !self.invites.busy
+                    && self.invites.rooms.get(self.invites.selected).is_some() =>
+            {
+                Action::AcceptInvite
+            }
+            Action::SendInvite
+                if self.mode == Screen::InviteUser && !self.invites.busy && self.can_invite() =>
+            {
+                if self.invites.username.trim().is_empty() {
+                    self.invites.status = "Enter a username.".into();
+                    Action::None
+                } else {
+                    Action::SendInvite
+                }
+            }
+            Action::Back if self.mode == Screen::Invites => {
+                self.mode = Screen::Rooms;
+                self.menu = None;
+                Action::None
+            }
+            Action::Back if self.mode == Screen::InviteUser => {
+                self.mode = Screen::Chat;
+                self.menu = None;
+                Action::None
+            }
             Action::ScrollUp if self.mode == Screen::Chat => {
                 self.scroll_up((self.viewport.height / 2).max(1));
                 Action::None
@@ -469,7 +697,18 @@ impl App {
             }
             Action::RetrySocket if self.mode != Screen::Chat || self.connected => Action::None,
             Action::Back if self.mode != Screen::Chat => Action::None,
-            Action::Logout if !matches!(self.mode, Screen::Rooms | Screen::Chat) => Action::None,
+            Action::Logout
+                if !matches!(
+                    self.mode,
+                    Screen::Rooms
+                        | Screen::Chat
+                        | Screen::Invites
+                        | Screen::InviteUser
+                        | Screen::CreateRoom
+                ) =>
+            {
+                Action::None
+            }
             Action::Quit
             | Action::Back
             | Action::Logout
@@ -504,7 +743,9 @@ impl App {
     }
 
     fn merge_history(&mut self, room_id: uuid::Uuid, messages: Vec<network::HistoryMessage>) {
-        if self.mode != Screen::Chat || self.room.as_ref().map(|r| r.id) != Some(room_id) {
+        if !matches!(self.mode, Screen::Chat | Screen::InviteUser)
+            || self.room.as_ref().map(|r| r.id) != Some(room_id)
+        {
             return;
         }
         if messages
@@ -554,6 +795,23 @@ impl App {
         self.viewport = Viewport::default();
     }
 
+    fn created_room(&mut self, room: network::Room) {
+        // Creation atomically gives the caller perms=1 in the backend.
+        // Unknown roles fail closed: membership alone does not grant invites.
+        self.created_rooms.insert(room.id);
+        self.rooms.retain(|existing| existing.id != room.id);
+        self.rooms.push(room);
+        self.room_search.clear();
+        self.searching_rooms = false;
+        self.selected = self.rooms.len().saturating_sub(1);
+        self.create = CreateRoomState::default();
+        if self.mode == Screen::CreateRoom {
+            self.mode = Screen::Rooms;
+            self.menu = None;
+        }
+        self.status = "Chatroom created. Refreshing your chatrooms…".into();
+    }
+
     fn logout(&mut self, reason: &str) {
         self.mode = Screen::Login;
         self.field = Field::Username;
@@ -564,6 +822,9 @@ impl App {
         self.messages.clear();
         self.room_messages.clear();
         self.history.clear();
+        self.invites = InvitesState::default();
+        self.create = CreateRoomState::default();
+        self.created_rooms.clear();
         self.viewport = Viewport::default();
         self.scroll = 0;
         self.connected = false;
@@ -607,6 +868,13 @@ enum Action {
     FetchRooms,
     SelectRoom,
     RetrySocket,
+    OpenInvites,
+    OpenInviteUser,
+    RefreshInvites,
+    AcceptInvite,
+    SendInvite,
+    OpenCreateRoom,
+    CreateRoom,
     ScrollUp,
     ScrollDown,
     Back,
@@ -678,6 +946,60 @@ fn start_rooms_fetch(
     let tx = tx.clone();
     tokio::spawn(async move {
         let result = network::fetch_rooms(&client, &server, &session).await;
+        let _ = tx.send(result).await;
+    })
+}
+
+fn start_invite_request(
+    app: &mut App,
+    action: Action,
+    server: &reqwest::Url,
+    client: &reqwest::Client,
+    tx: &mpsc::Sender<InviteResult>,
+) -> JoinHandle<()> {
+    app.invites.busy = true;
+    app.invites.status = match action {
+        Action::AcceptInvite => "Accepting invite…",
+        Action::SendInvite => "Sending invite…",
+        _ => "Loading pending invites…",
+    }
+    .into();
+    let session = app
+        .session
+        .as_ref()
+        .expect("authenticated invite action")
+        .clone();
+    let room_id = if action == Action::AcceptInvite {
+        app.invites
+            .rooms
+            .get(app.invites.selected)
+            .map(|room| room.id)
+    } else {
+        app.room.as_ref().map(|room| room.id)
+    };
+    let username = app.invites.username.trim().to_string();
+    let (server, client, tx) = (server.clone(), client.clone(), tx.clone());
+    tokio::spawn(async move {
+        let result = match action {
+            Action::AcceptInvite => {
+                let id = room_id.expect("selected pending invite");
+                InviteResult::Accepted(
+                    id,
+                    network::accept_invite(&client, &server, &session, id).await,
+                )
+            }
+            Action::SendInvite => InviteResult::Sent(
+                network::invite_user(
+                    &client,
+                    &server,
+                    &session,
+                    room_id.expect("active room"),
+                    &username,
+                )
+                .await,
+            ),
+            _ => InviteResult::Listed(network::fetch_invites(&client, &server, &session).await),
+        };
         let _ = tx.send(result).await;
     })
 }
@@ -757,6 +1079,9 @@ async fn main() -> AppResult<()> {
         viewport: Viewport::default(),
         room_messages: HashMap::new(),
         history: HashMap::new(),
+        invites: InvitesState::default(),
+        create: CreateRoomState::default(),
+        created_rooms: HashSet::new(),
         menu: None,
     };
     let (auth_tx, mut auth_rx) = mpsc::channel(1);
@@ -765,11 +1090,21 @@ async fn main() -> AppResult<()> {
     let (mut incoming_tx, mut incoming) = mpsc::channel(128);
     let mut socket: Option<SocketConnection> = None;
     let mut history_load: Option<HistoryLoad> = None;
+    let (invite_tx, mut invite_rx) = mpsc::channel(1);
+    let mut invite_task: Option<JoinHandle<()>> = None;
+    let (create_tx, mut create_rx) = mpsc::channel(1);
+    let mut create_task: Option<JoinHandle<()>> = None;
     let mut terminal = ratatui::init();
     let result = async {
         let mut events = EventStream::new();
         loop {
-            let active_room = (app.mode == Screen::Chat).then(|| app.room.as_ref().map(|r| r.id)).flatten();
+            if app.session.is_none() {
+                if let Some(task) = invite_task.take() { task.abort(); }
+                while invite_rx.try_recv().is_ok() {}
+                if let Some(task) = create_task.take() { task.abort(); }
+                while create_rx.try_recv().is_ok() {}
+            }
+            let active_room = matches!(app.mode, Screen::Chat | Screen::InviteUser).then(|| app.room.as_ref().map(|r| r.id)).flatten();
             if history_load.as_ref().is_some_and(|load| Some(load.room_id) != active_room) {
                 let load = history_load.take().expect("pending history");
                 load.task.abort();
@@ -801,6 +1136,74 @@ async fn main() -> AppResult<()> {
                 network::remaining(session.expires_at).unwrap_or_default()
             });
             tokio::select! {
+                result = create_rx.recv(), if create_task.is_some() => {
+                    create_task = None;
+                    app.create.busy = false;
+                    match result {
+                        Some(Ok(room)) => {
+                            app.created_room(room);
+                            if let Some(task) = rooms_task.take() { task.abort(); }
+                            while rooms_rx.try_recv().is_ok() {}
+                            rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
+                        }
+                        Some(Err(network::RoomsError::Expired)) => {
+                            close_socket(&mut socket).await;
+                            if let Some(task) = rooms_task.take() { task.abort(); }
+                            while rooms_rx.try_recv().is_ok() {}
+                            (incoming_tx, incoming) = mpsc::channel(128);
+                            app.logout("Session expired. Please log in again.");
+                        }
+                        Some(Err(network::RoomsError::Failed(error))) => app.create.status = error,
+                        None => app.create.status = "Chatroom creation interrupted. Please retry.".into(),
+                    }
+                }
+                result = invite_rx.recv(), if invite_task.is_some() => {
+                    invite_task = None;
+                    app.invites.busy = false;
+                    let error = match result {
+                        Some(InviteResult::Listed(Ok(invites))) => {
+                            app.invites.rooms = invites;
+                            app.invites.loaded = true;
+                            app.invites.selected = app.invites.selected.min(app.invites.rooms.len().saturating_sub(1));
+                            app.invites.status = if app.invites.rooms.is_empty() {
+                                "No pending invites.".into()
+                            } else { "Select an invite and press Enter to accept.".into() };
+                            None
+                        }
+                        Some(InviteResult::Accepted(id, Ok(()))) => {
+                            app.invites.rooms.retain(|room| room.id != id);
+                            app.invites.selected = app.invites.selected.min(app.invites.rooms.len().saturating_sub(1));
+                            app.status = "Invite accepted. Reloading your chatrooms…".into();
+                            // A stale rooms request must not overwrite the post-accept membership list.
+                            if let Some(task) = rooms_task.take() { task.abort(); }
+                            while rooms_rx.try_recv().is_ok() {}
+                            rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
+                            invite_task = Some(start_invite_request(&mut app, Action::RefreshInvites, &server, &client, &invite_tx));
+                            None
+                        }
+                        Some(InviteResult::Sent(Ok(()))) => {
+                            app.invites.username.clear();
+                            app.invites.status = "Invite sent. Esc returns to chat.".into();
+                            None
+                        }
+                        Some(InviteResult::Listed(Err(error)))
+                        | Some(InviteResult::Accepted(_, Err(error)))
+                        | Some(InviteResult::Sent(Err(error))) => Some(error),
+                        None => Some(network::RoomsError::Failed("Invite request interrupted. Please retry.".into())),
+                    };
+                    if let Some(error) = error {
+                        match error {
+                            network::RoomsError::Expired => {
+                                close_socket(&mut socket).await;
+                                if let Some(task) = rooms_task.take() { task.abort(); }
+                                while rooms_rx.try_recv().is_ok() {}
+                                (incoming_tx, incoming) = mpsc::channel(128);
+                                app.logout("Session expired. Please log in again.");
+                            }
+                            network::RoomsError::Failed(error) => app.invites.status = error,
+                        }
+                    }
+                }
                 result = async { (&mut history_load.as_mut().expect("history request").task).await }, if history_load.is_some() => {
                     let load = history_load.take().expect("completed history");
                     match result {
@@ -847,6 +1250,27 @@ async fn main() -> AppResult<()> {
                         Action::FetchRooms => {
                             if let Some(task) = rooms_task.take() { task.abort(); }
                             rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
+                            if !app.invites.busy {
+                                invite_task = Some(start_invite_request(&mut app, Action::RefreshInvites, &server, &client, &invite_tx));
+                            }
+                        }
+                        Action::CreateRoom => {
+                            if !app.create.busy {
+                                app.create.busy = true;
+                                app.create.status = "Creating chatroom…".into();
+                                let (client, server, session) = (client.clone(), server.clone(), app.session.as_ref().expect("authenticated creation").clone());
+                                let name = app.create.name.trim().to_string();
+                                let tx = create_tx.clone();
+                                create_task = Some(tokio::spawn(async move {
+                                    let result = network::create_room(&client, &server, &session, &name).await;
+                                    let _ = tx.send(result).await;
+                                }));
+                            }
+                        }
+                        action @ (Action::RefreshInvites | Action::AcceptInvite | Action::SendInvite) => {
+                            if !app.invites.busy {
+                                invite_task = Some(start_invite_request(&mut app, action, &server, &client, &invite_tx));
+                            }
                         }
                         Action::SelectRoom => {
                             app.open_selected_room();
@@ -861,8 +1285,11 @@ async fn main() -> AppResult<()> {
                             close_socket(&mut socket).await;
                             (incoming_tx, incoming) = mpsc::channel(128);
                             app.enter_rooms();
+                            if !app.invites.busy {
+                                invite_task = Some(start_invite_request(&mut app, Action::RefreshInvites, &server, &client, &invite_tx));
+                            }
                         }
-                        Action::None | Action::SwitchAuth | Action::SearchRooms | Action::FinishSearch | Action::ClearSearch | Action::ScrollUp | Action::ScrollDown => {}
+                        Action::None | Action::SwitchAuth | Action::SearchRooms | Action::FinishSearch | Action::ClearSearch | Action::ScrollUp | Action::ScrollDown | Action::OpenInvites | Action::OpenInviteUser | Action::OpenCreateRoom => {}
                     },
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
@@ -877,6 +1304,7 @@ async fn main() -> AppResult<()> {
                             app.menu = None;
                             app.rooms.clear();
                             rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
+                            invite_task = Some(start_invite_request(&mut app, Action::RefreshInvites, &server, &client, &invite_tx));
                         }
                         Some(Err(error)) => app.status = error,
                         None => app.status = "Authentication interrupted. Try again.".into(),
@@ -909,13 +1337,13 @@ async fn main() -> AppResult<()> {
                 }
                 event = incoming.recv() => match event {
                     Some(network::Update::Status { connected, text }) => {
-                        if app.mode == Screen::Chat {
+                        if matches!(app.mode, Screen::Chat | Screen::InviteUser) {
                             app.connected = connected;
                             app.status = text;
                         }
                     }
-                    Some(network::Update::Message(text)) if app.mode == Screen::Chat => app.receive_live(text),
-                    Some(network::Update::Expired) if app.mode == Screen::Chat => {
+                    Some(network::Update::Message(text)) if matches!(app.mode, Screen::Chat | Screen::InviteUser) => app.receive_live(text),
+                    Some(network::Update::Expired) if matches!(app.mode, Screen::Chat | Screen::InviteUser) => {
                         close_socket(&mut socket).await;
                         (incoming_tx, incoming) = mpsc::channel(128);
                         app.logout("Session expired. Please log in again.");
@@ -936,6 +1364,12 @@ async fn main() -> AppResult<()> {
     }
     .await;
     close_socket(&mut socket).await;
+    if let Some(task) = create_task {
+        task.abort();
+    }
+    if let Some(task) = invite_task {
+        task.abort();
+    }
     if let Some(load) = history_load {
         load.task.abort();
     }
@@ -979,6 +1413,9 @@ mod tests {
             viewport: Viewport::default(),
             room_messages: HashMap::new(),
             history: HashMap::new(),
+            invites: InvitesState::default(),
+            create: CreateRoomState::default(),
+            created_rooms: HashSet::new(),
             menu: None,
         }
     }
@@ -1481,5 +1918,170 @@ mod tests {
         assert_eq!(app.unread(), 0);
         assert_eq!(app.history[&id].unread, 0);
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn invite_pages_validate_and_keep_chat_state_while_receiving_messages() {
+        let mut app = auth_app();
+        app.username = "alice".into();
+        app.mode = Screen::Rooms;
+        assert_eq!(app.activate(Action::OpenInvites), Action::RefreshInvites);
+        assert_eq!(app.mode, Screen::Invites);
+        assert_eq!(app.activate(Action::AcceptInvite), Action::None);
+        app.invites.rooms.push(network::Room {
+            id: uuid::Uuid::nil(),
+            name: "Friends".into(),
+        });
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::AcceptInvite
+        );
+        app.invites.busy = true;
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::Rooms);
+        app.invites.busy = false;
+        app.room = Some(network::Room {
+            id: uuid::Uuid::nil(),
+            name: "Friends".into(),
+        });
+        app.mode = Screen::Chat;
+        app.input = "chat draft".into();
+        app.scroll = 3;
+        app.viewport.width = 78;
+        app.created_rooms.insert(uuid::Uuid::nil());
+        assert_eq!(app.activate(Action::OpenInviteUser), Action::None);
+        assert_eq!(app.mode, Screen::InviteUser);
+        assert!(
+            app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::SendInvite)
+        );
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert_eq!(app.invites.status, "Enter a username.");
+        for c in "bob".chars() {
+            app.key(press(KeyCode::Char(c), KeyModifiers::NONE), None);
+        }
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::SendInvite
+        );
+        app.receive_live("carol: message while inviting".into());
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.input, "chat draft");
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::Chat);
+        assert_eq!(app.scroll, 4);
+        assert_eq!(app.invites.username, "bob");
+        app.logout("Logged out");
+        assert!(app.invites.rooms.is_empty());
+        assert!(app.invites.username.is_empty());
+    }
+
+    #[test]
+    fn creating_chatroom_validates_blocks_repeated_submit_and_returns_to_list() {
+        let mut app = auth_app();
+        app.mode = Screen::Rooms;
+        assert!(
+            app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::OpenCreateRoom)
+        );
+        app.key(press(KeyCode::Char('c'), KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::CreateRoom);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert!(app.create.status.contains("valid chatroom name"));
+        for c in "Friends".chars() {
+            app.key(press(KeyCode::Char(c), KeyModifiers::NONE), None);
+        }
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::CreateRoom
+        );
+        app.create.busy = true;
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert!(
+            !app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::CreateRoom)
+        );
+        app.create.busy = false;
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::Rooms);
+        assert_eq!(app.create.name, "Friends");
+        app.activate(Action::OpenCreateRoom);
+        app.room_search = "hidden".into();
+        let room = network::Room {
+            id: uuid::Uuid::max(),
+            name: "Friends".into(),
+        };
+        app.created_room(room.clone());
+        assert_eq!(app.mode, Screen::Rooms);
+        assert_eq!(app.selected_room(), Some(&room));
+        assert!(app.room_search.is_empty());
+        assert!(app.create.name.is_empty());
+        app.logout("Logged out");
+        assert!(!app.create.busy);
+    }
+
+    #[test]
+    fn ordinary_members_cannot_open_or_submit_invites_and_creators_use_ctrl_n() {
+        let mut app = auth_app();
+        app.mode = Screen::Rooms;
+        let room = network::Room {
+            id: uuid::Uuid::max(),
+            name: "Friends".into(),
+        };
+        app.rooms.push(room.clone());
+        app.open_selected_room();
+        app.input = "keep this draft".into();
+        assert!(!app.can_invite());
+        assert!(
+            !app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::OpenInviteUser)
+        );
+        app.key(press(KeyCode::Char('n'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.mode, Screen::Chat);
+        app.activate(Action::OpenInviteUser);
+        assert_eq!(app.mode, Screen::Chat);
+        // A successful server creation is evidence of creator permissions.
+        app.created_room(room);
+        assert!(app.can_invite());
+        assert!(
+            app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::OpenInviteUser && entry.shortcut == "Ctrl+N")
+        );
+        app.key(press(KeyCode::Char('n'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.mode, Screen::InviteUser);
+        assert_eq!(app.input, "keep this draft");
+        app.invites.username = "bob".into();
+        app.created_rooms.clear();
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert!(
+            !app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::SendInvite)
+        );
+        app.activate(Action::Back);
+        assert_eq!(app.mode, Screen::Chat);
+        app.logout("Logged out");
+        assert!(app.created_rooms.is_empty());
     }
 }

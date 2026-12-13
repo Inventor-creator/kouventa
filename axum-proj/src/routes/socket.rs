@@ -40,7 +40,11 @@ pub async fn ws_handler(
     let username: String = token_handle::get_username_from_token(token.to_string());
     let u_id: Uuid = token_handle::get_uuid_from_token(token.to_string()).unwrap();
 
-    if !is_member(&room_id, &u_id, &state.db).await {
+    let member = is_member(&room_id, &u_id, &state.db).await.map_err(|err| {
+        eprintln!("Room membership lookup failed: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if !member {
         return Err(StatusCode::FORBIDDEN);
     }
 

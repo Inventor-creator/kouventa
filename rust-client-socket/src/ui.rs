@@ -13,6 +13,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Screen::Login | Screen::Register => draw_auth(frame, app),
         Screen::Rooms => draw_rooms(frame, app),
         Screen::Chat => draw_chat(frame, app),
+        Screen::Invites => draw_invites(frame, app),
+        Screen::InviteUser => draw_invite_user(frame, app),
+        Screen::CreateRoom => draw_create_room(frame, app),
     }
     if app.menu.is_some() {
         draw_menu(frame, app);
@@ -141,8 +144,13 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(format!(
-            " Ctrl+: / Ctrl-P actions • Ctrl+U/D scroll • End latest • Esc rooms | {}",
-            app.server
+            " Ctrl-P actions{} • Ctrl+U/D scroll • End latest • Esc rooms | {}",
+            if app.can_invite() {
+                " • Ctrl+N invite"
+            } else {
+                ""
+            },
+            app.server,
         ))
         .dark_gray(),
         areas[3],
@@ -163,6 +171,23 @@ fn draw_rooms(frame: &mut Frame, app: &App) {
         ]))
         .block(Block::default().borders(Borders::BOTTOM)),
         areas[0],
+    );
+    let pending = if app.invites.busy {
+        "Invites: loading…".to_string()
+    } else if app.invites.loaded {
+        format!("Pending invites: {} [I]", app.invites.rooms.len())
+    } else {
+        "Invites: unavailable [I]".to_string()
+    };
+    let badge_width = (pending.chars().count() as u16 + 2).min(areas[0].width);
+    frame.render_widget(
+        Paragraph::new(pending).alignment(Alignment::Right).cyan(),
+        Rect::new(
+            areas[0].right().saturating_sub(badge_width),
+            areas[0].y + 1.min(areas[0].height.saturating_sub(1)),
+            badge_width,
+            areas[0].height.min(1),
+        ),
     );
     let height = areas[1].height.saturating_sub(2) as usize;
     let start = app.selected.saturating_sub(height.saturating_sub(1));
@@ -217,7 +242,7 @@ fn draw_rooms(frame: &mut Frame, app: &App) {
             )
         } else {
             format!(
-                " {}\n ↑/↓ select • Enter open • / search • R refresh • Ctrl+: / Ctrl-P actions",
+                " {}\n ↑/↓ select • Enter open • C create • I invites • R refresh • Ctrl-P actions",
                 app.status
             )
         }),
@@ -233,6 +258,182 @@ fn draw_rooms(frame: &mut Frame, app: &App) {
                     .count()
                     .min(areas[2].width.saturating_sub(10) as usize) as u16,
             areas[2].y,
+        ));
+    }
+}
+
+fn draw_create_room(frame: &mut Frame, app: &App) {
+    let areas = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(frame.area());
+    frame.render_widget(
+        Paragraph::new(" AXUM / CHAT • Create chatroom ".cyan().bold())
+            .block(Block::default().borders(Borders::BOTTOM)),
+        areas[0],
+    );
+    let width = areas[1].width.saturating_sub(2) as usize;
+    let name: String = app
+        .create
+        .name
+        .chars()
+        .rev()
+        .take(width)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    frame.render_widget(
+        Paragraph::new(name.clone()).block(
+            Block::bordered()
+                .title(" Chatroom name ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        areas[1],
+    );
+    frame.render_widget(
+        Paragraph::new(if app.create.status.is_empty() {
+            "Create a room. You will be its creator and can invite other users."
+        } else {
+            app.create.status.as_str()
+        })
+        .wrap(Wrap { trim: false }),
+        areas[2],
+    );
+    frame.render_widget(
+        Paragraph::new("Enter create • Esc chatrooms • Ctrl-L logout\nCtrl+: / Ctrl-P actions")
+            .dark_gray(),
+        areas[3],
+    );
+    if !app.create.busy && app.menu.is_none() && areas[1].width > 2 && areas[1].height > 2 {
+        frame.set_cursor_position((
+            areas[1].x + 1 + (name.chars().count() as u16).min(areas[1].width - 2),
+            areas[1].y + 1,
+        ));
+    }
+}
+
+fn draw_invites(frame: &mut Frame, app: &App) {
+    let areas = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .split(frame.area());
+    frame.render_widget(
+        Paragraph::new(" AXUM / CHAT • Pending invites ".cyan().bold())
+            .block(Block::default().borders(Borders::BOTTOM)),
+        areas[0],
+    );
+    let height = areas[1].height.saturating_sub(2) as usize;
+    let start = app
+        .invites
+        .selected
+        .saturating_sub(height.saturating_sub(1));
+    let lines: Vec<Line> = if app.invites.busy {
+        vec![Line::from(app.invites.status.as_str()).yellow()]
+    } else if app.invites.rooms.is_empty() {
+        vec![
+            Line::from(if app.invites.loaded {
+                "No pending invites."
+            } else {
+                "Invites unavailable. Press R to retry."
+            })
+            .dark_gray(),
+        ]
+    } else {
+        app.invites
+            .rooms
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(index, room)| {
+                let line = Line::from(format!(
+                    "{} {}",
+                    if index == app.invites.selected {
+                        "›"
+                    } else {
+                        " "
+                    },
+                    room.name
+                ));
+                if index == app.invites.selected {
+                    line.cyan().bold()
+                } else {
+                    line
+                }
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Pending invites ")),
+        areas[1],
+    );
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{}\n↑/↓ select • Enter accept • R refresh • Esc rooms • Ctrl-P actions",
+            app.invites.status,
+        )),
+        areas[2],
+    );
+}
+
+fn draw_invite_user(frame: &mut Frame, app: &App) {
+    let areas = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(frame.area());
+    let room = app.room.as_ref().map_or("", |room| room.name.as_str());
+    frame.render_widget(
+        Paragraph::new(
+            format!(" AXUM / CHAT • Invite someone to {room}")
+                .cyan()
+                .bold(),
+        )
+        .block(Block::default().borders(Borders::BOTTOM)),
+        areas[0],
+    );
+    let width = areas[1].width.saturating_sub(2) as usize;
+    let username: String = app
+        .invites
+        .username
+        .chars()
+        .rev()
+        .take(width)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    frame.render_widget(
+        Paragraph::new(username.clone()).block(
+            Block::bordered()
+                .title(" Username to invite ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        areas[1],
+    );
+    frame.render_widget(
+        Paragraph::new(app.invites.status.as_str()).wrap(Wrap { trim: false }),
+        areas[2],
+    );
+    frame.render_widget(
+        Paragraph::new(
+            "Enter send invite • Esc back to chat\nCtrl+: / Ctrl-P actions • Ctrl-L logout",
+        )
+        .dark_gray(),
+        areas[3],
+    );
+    if !app.invites.busy && app.menu.is_none() && areas[1].width > 2 && areas[1].height > 2 {
+        frame.set_cursor_position((
+            areas[1].x + 1 + (username.chars().count() as u16).min(areas[1].width - 2),
+            areas[1].y + 1,
         ));
     }
 }
@@ -437,6 +638,9 @@ mod tests {
                 viewport: Default::default(),
                 room_messages: Default::default(),
                 history: Default::default(),
+                invites: Default::default(),
+                create: Default::default(),
+                created_rooms: Default::default(),
                 menu: None,
             };
             terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -509,6 +713,9 @@ mod tests {
             viewport: Default::default(),
             room_messages: Default::default(),
             history: Default::default(),
+            invites: Default::default(),
+            create: Default::default(),
+            created_rooms: Default::default(),
             menu: None,
         };
         terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -548,6 +755,9 @@ mod tests {
             viewport: Default::default(),
             room_messages: Default::default(),
             history: Default::default(),
+            invites: Default::default(),
+            create: Default::default(),
+            created_rooms: Default::default(),
             menu: None,
         };
         let row = |terminal: &Terminal<TestBackend>, y| {
@@ -565,6 +775,13 @@ mod tests {
             id: uuid::Uuid::nil(),
             name: "Friends".into(),
         });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(row(&terminal, 4).contains("Friends"));
+        app.invites.loaded = true;
+        app.invites.rooms = app.rooms.clone();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(row(&terminal, 1).contains("Pending invites: 1 [I]"));
+        app.mode = Screen::Invites;
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         assert!(row(&terminal, 4).contains("Friends"));
     }
@@ -595,9 +812,20 @@ mod tests {
             viewport: Default::default(),
             room_messages: Default::default(),
             history: Default::default(),
+            invites: Default::default(),
+            create: Default::default(),
+            created_rooms: Default::default(),
             menu: None,
         };
-        for mode in [Screen::Login, Screen::Register, Screen::Rooms, Screen::Chat] {
+        for mode in [
+            Screen::Login,
+            Screen::Register,
+            Screen::Rooms,
+            Screen::Chat,
+            Screen::Invites,
+            Screen::InviteUser,
+            Screen::CreateRoom,
+        ] {
             app.mode = mode;
             app.menu = Some(crate::Menu {
                 entries: app.commands(),
